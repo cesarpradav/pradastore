@@ -45,11 +45,14 @@ async function getBcvFromSupabase() {
   return null;
 }
 
-// Función para obtener tasa de Binance P2P directamente
+// Función para obtener tasa de Binance P2P directamente (con timeout corto)
 async function getBinanceP2pRate(): Promise<number | null> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4500);
   try {
     const res = await fetch('https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search', {
       method: 'POST',
+      signal: controller.signal,
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
@@ -74,29 +77,42 @@ async function getBinanceP2pRate(): Promise<number | null> {
         .filter((price: number) => !isNaN(price) && price > 0);
 
       if (prices.length > 0) {
-        // Promedio de las primeras mejores ofertas
         const sum = prices.reduce((acc, p) => acc + p, 0);
         return parseFloat((sum / prices.length).toFixed(2));
       }
     }
   } catch (err) {
-    console.warn('Error consultando Binance P2P directo:', err);
+    console.warn('Binance P2P directo no disponible (posible geofencing):', err instanceof Error ? err.message : err);
+  } finally {
+    clearTimeout(timeout);
   }
   return null;
 }
 
-// Función de respaldo con DolarApi Venezuela
+// Función de respaldo con DolarApi Venezuela (rápida y sin bloqueo regional)
 async function getDolarApiRates() {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4500);
   try {
-    const res = await fetch('https://ve.dolarapi.com/v1/dolares');
+    const res = await fetch('https://ve.dolarapi.com/v1/dolares', {
+      signal: controller.signal,
+      headers: { 'Accept': 'application/json' }
+    });
     if (res.ok) {
       const list: any[] = await res.json();
-      const oficial = list.find(d => d.fuente === 'oficial')?.promedio || 0;
-      const paralelo = list.find(d => d.fuente === 'paralelo')?.promedio || 0;
-      return { oficial, paralelo };
+      const oficialObj = list.find(d => d.fuente === 'oficial');
+      const paraleloObj = list.find(d => d.fuente === 'paralelo');
+      return {
+        oficial: oficialObj?.promedio || 0,
+        oficialDate: oficialObj?.fechaActualizacion || null,
+        paralelo: paraleloObj?.promedio ? parseFloat(Number(paraleloObj.promedio).toFixed(2)) : 0,
+        paraleloDate: paraleloObj?.fechaActualizacion || null,
+      };
     }
   } catch (err) {
-    console.warn('Error consultando DolarApi:', err);
+    console.warn('Error consultando DolarApi:', err instanceof Error ? err.message : err);
+  } finally {
+    clearTimeout(timeout);
   }
   return null;
 }
@@ -111,73 +127,46 @@ export function setupRatesRoutes(app: express.Express) {
       return res.json({ ...ratesCache.data, cached: true });
     }
 
-    // 1. Prioridad: Supabase para BCV
-    const supabaseBcv = await getBcvFromSupabase();
+    // Consultar todas las fuentes en paralelo para máxima velocidad
+    const [supabaseBcv, binanceDirectRate, dolarApi] = await Promise.all([
+      getBcvFromSupabase(),
+      getBinanceP2pRate(),
+      getDolarApiRates(),
+    ]);
 
-    // 2. Obtener Binance P2P directamente desde Binance
-    const binanceDirectRate = await getBinanceP2pRate();
-
-    // 3. Obtener Cotizave o DolarApi como respaldo
-    let cotizaveBinance = 0;
-    let cotizaveParalelo = 0;
-    let cotizaveBcv = 0;
-
-    const apiKey = process.env.COTIZAVE_API_KEY || DEFAULT_COTIZAVE_KEY;
-    try {
-      const response = await fetch(COTIZAVE_API_URL, {
-        headers: { 'X-API-Key': apiKey, 'Accept': 'application/json' }
-      });
-
-      if (response.ok) {
-        const rawData = await response.json();
-        const ratesList: any[] = Array.isArray(rawData.rates) ? rawData.rates : [];
-        const binanceRateObj = ratesList.find(r => r.market === 'binance');
-        const parallelRateObj = ratesList.find(r => r.market === 'parallel');
-        const bcvApiObj = ratesList.find(r => r.market === 'reference' && r.base === 'USD');
-
-        cotizaveBinance = binanceRateObj?.mid || binanceRateObj?.ask || 0;
-        cotizaveParalelo = parallelRateObj?.mid || 0;
-        cotizaveBcv = bcvApiObj?.mid || 0;
-      }
-    } catch (e) {
-      // Cotizave bloqueado por Cloudflare
-    }
-
-    // Si Cotizave falló para paralelo / respaldo, usar DolarApi
-    let fallbackApi = null;
-    if (!binanceDirectRate && !cotizaveBinance) {
-      fallbackApi = await getDolarApiRates();
-    }
-
-    const finalBinance = binanceDirectRate || cotizaveBinance || fallbackApi?.paralelo || 0;
-    const finalParalelo = cotizaveParalelo || fallbackApi?.paralelo || finalBinance;
-    const finalBcvRate = supabaseBcv?.rate || cotizaveBcv || fallbackApi?.oficial || 0;
+    const finalBinance = binanceDirectRate || dolarApi?.paralelo || 0;
+    const finalParalelo = dolarApi?.paralelo || finalBinance;
+    const finalBcvRate = supabaseBcv?.rate || dolarApi?.oficial || 0;
 
     const finalBcv = supabaseBcv || {
       rate: finalBcvRate,
-      source: 'BCV Oficial',
-      updated_at: new Date().toISOString(),
-      effective_date: null,
+      source: 'BCV Oficial (DolarApi)',
+      updated_at: dolarApi?.oficialDate || new Date().toISOString(),
+      effective_date: dolarApi?.oficialDate || null,
       from_supabase: false
     };
 
     const combinedData = {
-      success: true,
-      source: supabaseBcv ? 'Supabase (BCV) + Binance P2P' : 'Binance P2P / DolarApi',
+      success: finalBcvRate > 0 || finalBinance > 0,
+      source: `${supabaseBcv ? 'Supabase (BCV)' : 'DolarApi (BCV)'} + ${binanceDirectRate ? 'Binance P2P' : 'DolarApi (Paralelo)'}`,
       supabase_connected: !!supabaseBcv,
       fetched_at: new Date().toISOString(),
       rates: {
         bcv: finalBcv,
-        paralelo: { rate: finalParalelo, updated_at: new Date().toISOString() },
+        paralelo: { rate: finalParalelo, updated_at: dolarApi?.paraleloDate || new Date().toISOString() },
         binance: {
           rate: finalBinance,
-          source: binanceDirectRate ? 'Binance P2P Oficial' : 'Cotizave / DolarApi',
+          source: binanceDirectRate ? 'Binance P2P Oficial' : 'Mercado Paralelo (DolarApi)',
           updated_at: new Date().toISOString()
         }
       }
     };
 
-    ratesCache = { timestamp: now, data: combinedData };
-    return res.json(combinedData);
+    if (combinedData.success) {
+      ratesCache = { timestamp: now, data: combinedData };
+      return res.json(combinedData);
+    }
+
+    res.status(500).json({ error: 'No se pudieron obtener las tasas' });
   });
 }
